@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+
+echo "Running staged-file checks..."
+
+if ! git diff --cached --check; then
+    echo "Commit blocked: whitespace errors were found in staged changes." >&2
+    exit 1
+fi
+
+if ! command -v gitleaks >/dev/null 2>&1; then
+    echo "Commit blocked: gitleaks is required but was not found in PATH." >&2
+    echo "Install it from https://github.com/gitleaks/gitleaks#installing" >&2
+    exit 1
+fi
+
+gitleaks protect --staged --no-banner --redact
+
+python_files=$(git diff --cached --name-only --diff-filter=ACMR -- '*.py')
+if [ -n "$python_files" ]; then
+    python3 -m py_compile $python_files
+fi
+
+echo "Pre-commit checks passed."

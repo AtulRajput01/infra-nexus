@@ -1,0 +1,23 @@
+# Generated reports and local cache
+*.html
+cache/
+
+# Python files
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Local environment and tooling
+.venv/
+venv/
+env/
+.env
+.env.*
+!.env.example
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# OS/editor files
+.DS_Store
+.vscode/
