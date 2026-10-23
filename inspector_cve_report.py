@@ -21,8 +21,10 @@ import json
 import os
 import subprocess
 import sys
+import time
 from collections import defaultdict
-from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 
 # ──────────────────────────────────────────────────────────────────────────────
 #  CONSTANTS / DEFAULTS
@@ -91,23 +93,37 @@ def parse_args():
         "--title", default=None, metavar="TITLE",
         help="Custom report title (default: auto-generated from account ID)",
     )
+    p.add_argument(
+        "--min-score", type=float, default=None, metavar="SCORE",
+        help="Only include findings with Inspector score >= SCORE (e.g. 7.0)",
+    )
+    p.add_argument(
+        "--exclude-repos", nargs="+", default=[], metavar="REPO",
+        help="Repository names to exclude from the report",
+    )
     return p.parse_args()
 
 
 # ──────────────────────────────────────────────────────────────────────────────
 #  AWS HELPERS
 # ──────────────────────────────────────────────────────────────────────────────
-def aws_cmd(args, profile=None):
-    """Run an AWS CLI command and return parsed JSON output."""
+def aws_cmd(args, profile=None, retries=4):
+    """Run an AWS CLI command and return parsed JSON, with exponential-backoff retry on throttling."""
     cmd = ["aws"] + args + ["--output", "json"]
     if profile:
-        cmd = ["aws", "--profile", profile] + args[1:] + ["--output", "json"]
-        # Rebuild properly
         cmd = ["aws", "--profile", profile] + args + ["--output", "json"]
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        raise RuntimeError(f"AWS CLI error: {result.stderr.strip()}")
-    return json.loads(result.stdout)
+    for attempt in range(retries):
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode == 0:
+            return json.loads(result.stdout)
+        err = result.stderr.strip()
+        if any(k in err for k in ("ThrottlingException", "Rate exceeded", "RequestLimitExceeded")):
+            wait = 2 ** attempt
+            print(f"    [throttled] retrying in {wait}s (attempt {attempt+1}/{retries})…", flush=True)
+            time.sleep(wait)
+            continue
+        raise RuntimeError(f"AWS CLI error: {err}")
+    raise RuntimeError(f"AWS CLI failed after {retries} retries (throttled)")
 
 
 def get_account_id(profile=None):
@@ -186,7 +202,24 @@ def fetch_all_findings(region, profile=None, cache_dir=None, no_cache=False):
 # ──────────────────────────────────────────────────────────────────────────────
 #  DATA PROCESSING
 # ──────────────────────────────────────────────────────────────────────────────
-def process_findings(all_raw, target_tags, severity_filter=None):
+def _days_ago(date_str):
+    """Return 'X days ago' string from a date string like '2024-01-15 10:00:00'."""
+    if not date_str or date_str == "None":
+        return ""
+    try:
+        dt = datetime.strptime(date_str[:19], "%Y-%m-%d %H:%M:%S")
+        delta = datetime.now() - dt
+        days = delta.days
+        if days == 0:
+            return "today"
+        if days == 1:
+            return "1 day ago"
+        return f"{days} days ago"
+    except Exception:
+        return ""
+
+
+def process_findings(all_raw, target_tags, severity_filter=None, min_score=None, exclude_repos=None):
     """
     Deduplicate by findingArn, then filter for images matching target_tags.
     Returns:
@@ -195,7 +228,8 @@ def process_findings(all_raw, target_tags, severity_filter=None):
       - tag_counts     : dict[tag] = int
       - all_cve_ids    : set of CVE IDs
     """
-    target_set = set(target_tags)
+    target_set   = set(target_tags)
+    exclude_set  = set(exclude_repos or [])
 
     # Deduplicate
     seen, unique = set(), []
@@ -210,21 +244,28 @@ def process_findings(all_raw, target_tags, severity_filter=None):
     print(f"\n  Raw findings  : {len(all_raw)}")
     print(f"  After dedup   : {len(unique)}")
 
-    repo_tag_rows  = defaultdict(lambda: defaultdict(list))
+    repo_tag_rows   = defaultdict(lambda: defaultdict(list))
     severity_counts = defaultdict(int)
     tag_counts      = defaultdict(int)
     all_cve_ids     = set()
 
     for finding in unique:
-        sev = finding.get("severity", "UNTRIAGED")
+        sev   = finding.get("severity", "UNTRIAGED")
+        score = finding.get("inspectorScore")
+
         if severity_filter and sev not in severity_filter:
+            continue
+        if min_score is not None and (score is None or float(score) < min_score):
             continue
 
         for res in finding.get("resources", []):
-            det   = res.get("details", {}).get("awsEcrContainerImage", {})
-            repo  = det.get("repositoryName", "unknown")
-            tags  = det.get("imageTags", [])
+            det    = res.get("details", {}).get("awsEcrContainerImage", {})
+            repo   = det.get("repositoryName", "unknown")
+            tags   = det.get("imageTags", [])
             region = res.get("region", "")
+
+            if repo in exclude_set:
+                continue
 
             matched = [t for t in tags if t in target_set]
             if not matched:
@@ -232,9 +273,9 @@ def process_findings(all_raw, target_tags, severity_filter=None):
 
             pvd       = finding.get("packageVulnerabilityDetails", {})
             cve_id    = pvd.get("vulnerabilityId") or finding.get("title", "N/A")
-            score     = finding.get("inspectorScore")
             cvss_list = pvd.get("cvss", [])
             vuln_pkgs = pvd.get("vulnerablePackages", [])
+            first_str = str(finding.get("firstObservedAt", ""))[:19].replace("T", " ")
 
             all_cve_ids.add(cve_id)
             severity_counts[sev] += 1
@@ -247,7 +288,8 @@ def process_findings(all_raw, target_tags, severity_filter=None):
                 "title":       finding.get("title", ""),
                 "description": finding.get("description", ""),
                 "status":      finding.get("status", ""),
-                "first_seen":  str(finding.get("firstObservedAt", ""))[:19].replace("T", " "),
+                "first_seen":  first_str,
+                "first_seen_ago": _days_ago(first_str),
                 "last_seen":   str(finding.get("lastObservedAt",  ""))[:19].replace("T", " "),
                 "packages":    vuln_pkgs,
                 "remediation": finding.get("remediation", {}).get("recommendation", {}).get("text", ""),
@@ -340,20 +382,32 @@ def render_finding_rows(rows_list):
     ))
     out = []
     for i, r in enumerate(rows_sorted, 1):
-        sev = r["severity"]
+        sev      = r["severity"]
+        score_v  = f'{float(r["score"]):.1f}' if r["score"] is not None else ""
+        fix_url  = r.get("fix_url", "")
+        ago_txt  = r.get("first_seen_ago") or r["first_seen"]
+        ago_tip  = f' title="{esc(r["first_seen"])}"' if r.get("first_seen_ago") else ""
+        cve_link = (f'<a class="cve-link" href="{esc(fix_url)}" target="_blank" rel="noopener">' +
+                    f'{esc(r["cve_id"])}</a>') if fix_url else esc(r["cve_id"])
+        copy_btn = (f'<button class="copy-btn" onclick="copyCVE(event,\'{esc(r["cve_id"])}\')"' +
+                    f' title="Copy CVE ID">&#x2398;</button>')
+        pkg_names = " ".join(p.get("name", "") for p in r["packages"])
         out.append(
-            f'<tr class="fr" data-sev="{sev}" data-repo="{esc(r["repo"])}" data-tag="{esc(r["tag"])}">'
-            f'<td class="idx">{i}</td>'
-            f'<td class="cve-cell"><code class="cve-id">{esc(r["cve_id"])}</code></td>'
-            f'<td>{sev_badge(sev)}</td>'
-            f'<td class="score-cell">{score_cell(r["score"], sev)}</td>'
-            f'<td class="pkg-cell">{pkg_html(r["packages"])}</td>'
-            f'<td class="desc-cell">{esc(r["description"])[:300]}{"…" if len(r["description"]) > 300 else ""}</td>'
-            f'<td class="rem-cell">{esc(r["remediation"])[:150]}{"…" if len(str(r.get("remediation",""))) > 150 else ""}</td>'
-            f'<td class="dt-cell">{r["first_seen"]}</td>'
-            f'<td class="hash-cell"><code title="{esc(r["image_hash"])}">{esc(r["image_hash"])[:16]}…</code></td>'
-            f'<td class="plat-cell">{esc(r["platform"])}</td>'
-            f'<td class="reg-cell">{esc(r["region"])}</td>'
+            f'<tr class="fr" data-sev="{sev}" data-score="{score_v}"' +
+            f' data-repo="{esc(r["repo"])}" data-tag="{esc(r["tag"])}"' +
+            f' data-cve="{esc(r["cve_id"])}" data-pkg="{esc(pkg_names)}"' +
+            f' data-region="{esc(r["region"])}" data-date="{esc(r["first_seen"])}">' +
+            f'<td class="idx">{i}</td>' +
+            f'<td class="cve-cell"><code class="cve-id">{cve_link}</code>{copy_btn}</td>' +
+            f'<td data-sort="{SEVERITY_ORDER.get(sev,9)}">{sev_badge(sev)}</td>' +
+            f'<td class="score-cell" data-sort="{score_v or 0}">{score_cell(r["score"], sev)}</td>' +
+            f'<td class="pkg-cell">{pkg_html(r["packages"])}</td>' +
+            f'<td class="desc-cell">{esc(r["description"])[:300]}{"…" if len(r["description"]) > 300 else ""}</td>' +
+            f'<td class="rem-cell">{esc(r["remediation"])[:150]}{"…" if len(str(r.get("remediation",""))) > 150 else ""}</td>' +
+            f'<td class="dt-cell" data-sort="{esc(r["first_seen"])}">{ago_txt}<span class="dt-full"{ago_tip}></span></td>' +
+            f'<td class="hash-cell"><code title="{esc(r["image_hash"])}">{esc(r["image_hash"])[:16]}…</code></td>' +
+            f'<td class="plat-cell">{esc(r["platform"])}</td>' +
+            f'<td class="reg-cell">{esc(r["region"])}</td>' +
             f'</tr>'
         )
     return "".join(out)
@@ -404,9 +458,13 @@ def render_repo_sections(repo_tag_rows, target_tags):
                 f'<div class="tbl-scroll">'
                 f'<table class="ftable">'
                 f'<thead><tr>'
-                f'<th>#</th><th>CVE ID</th><th>Severity</th><th>Score</th>'
+                f'<th>#</th>'
+                f'<th>CVE ID</th>'
+                f'<th class="sortable" onclick="sortTable(this,2)" title="Sort by Severity">Severity <span class="sort-icon">&#x21F5;</span></th>'
+                f'<th class="sortable" onclick="sortTable(this,3)" title="Sort by Score">Score <span class="sort-icon">&#x21F5;</span></th>'
                 f'<th>Vulnerable Package(s)</th><th>Description</th>'
-                f'<th>Remediation</th><th>First Seen</th>'
+                f'<th>Remediation</th>'
+                f'<th class="sortable" onclick="sortTable(this,7)" title="Sort by First Seen">First Seen <span class="sort-icon">&#x21F5;</span></th>'
                 f'<th>Image Digest</th><th>Platform</th><th>Region</th>'
                 f'</tr></thead>'
                 f'<tbody>{render_finding_rows(rows_list)}</tbody>'
@@ -420,14 +478,18 @@ def render_repo_sections(repo_tag_rows, target_tags):
 
         out.append(
             f'<section class="repo-sec" id="{anchor}">'
-            f'<div class="repo-hdr">'
+            f'<div class="repo-hdr" onclick="toggleRepo(\'{anchor}\')" title="Click to collapse/expand">'
             f'<div class="repo-hdr-left"><span class="repo-icon">📦</span>'
             f'<h2 class="repo-name">{esc(repo)}</h2></div>'
             f'<div class="repo-hdr-right">'
             f'<span class="rstat">Total <b>{total_r}</b></span>'
-            f'{crit_html}{high_html}</div></div>'
+            f'{crit_html}{high_html}'
+            f'<span class="collapse-btn" id="cbtn-{anchor}">&#x25BC;</span>'
+            f'</div></div>'
+            f'<div class="repo-body" id="rbody-{anchor}">'
             f'<div class="tab-bar">{"".join(tab_btns)}</div>'
             f'{"".join(tab_contents)}'
+            f'</div>'
             f'</section>'
         )
     return "\n".join(out)
@@ -491,7 +553,7 @@ def render_tag_filter_opts(target_tags, tag_counts):
 # ──────────────────────────────────────────────────────────────────────────────
 #  HTML TEMPLATE
 # ──────────────────────────────────────────────────────────────────────────────
-CSS = """
+CSS = r"""
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap');
 :root{--bg:#080c14;--surf:#0f1320;--surf2:#161b2d;--surf3:#1d2340;--border:#232845;--border2:#2d3558;--text:#e2e8f8;--muted:#64748b;--accent:#6366f1;--accent2:#818cf8}
 *{box-sizing:border-box;margin:0;padding:0}
@@ -624,10 +686,72 @@ table.ftable{width:100%;border-collapse:collapse;font-size:12px}
 .scroll-top:hover{transform:translateY(-3px);box-shadow:0 8px 28px #6366f166}
 
 @media print{.filter-bar,.scroll-top{display:none}.tab-pane{display:block!important}}
+
+/* ── LIGHT THEME ─────────────────────────────────────────────────────────── */
+body.light{--bg:#f1f5fb;--surf:#ffffff;--surf2:#e8edf7;--surf3:#dde3ef;--border:#c8d3e8;--border2:#b0bdd0;--text:#1a2035;--muted:#5a6480;--accent:#4f46e5;--accent2:#4338ca}
+body.light .hdr{background:linear-gradient(135deg,#f1f5fb 0%,#e8edf8 45%,#eceaf8 100%)}
+body.light .hdr-title{background:linear-gradient(90deg,#4f46e5,#7c3aed,#0891b2);-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text}
+body.light .hdr::after{background:radial-gradient(circle,#6366f128 0%,transparent 70%)}
+body.light .filter-bar{background:rgba(241,245,251,.95)}
+body.light .scroll-top{background:linear-gradient(135deg,#4f46e5,#7c3aed)}
+body.light .repo-hdr{background:linear-gradient(90deg,#e8edf7 0%,#ebe8f8 100%)}
+body.light .cve-id{color:#3b82f6;background:#eff6ff}
+body.light .sc:hover{box-shadow:0 8px 24px #0001}
+body.light .toc-item:hover{border-color:var(--accent)}
+body.light code{color:#1e40af}
+
+/* ── THEME TOGGLE BUTTON ─────────────────────────────────────────────────── */
+.theme-toggle{position:absolute;top:20px;right:24px;display:flex;align-items:center;gap:6px;background:rgba(255,255,255,.09);border:1px solid rgba(255,255,255,.2);border-radius:24px;padding:7px 16px;cursor:pointer;font-size:12px;font-weight:600;color:var(--text);font-family:inherit;backdrop-filter:blur(10px);transition:all .22s;z-index:20;letter-spacing:.3px}
+.theme-toggle:hover{background:rgba(255,255,255,.18);border-color:var(--accent);transform:translateY(-2px);box-shadow:0 4px 16px #6366f130}
+.theme-toggle::before{content:'\2600\FE0F';font-size:14px;line-height:1}
+.theme-toggle[data-mode='light']::before{content:'\1F319'}
+body.light .theme-toggle{background:rgba(0,0,0,.06);border-color:rgba(0,0,0,.16);color:var(--text)}
+body.light .theme-toggle:hover{background:rgba(0,0,0,.11);border-color:var(--accent);box-shadow:0 4px 16px #4f46e520}
+
+/* ── SORTABLE HEADERS ──────────────────────────────────────────────────── */
+.ftable th.sortable{cursor:pointer;user-select:none}
+.ftable th.sortable:hover{color:var(--accent2)}
+.sort-icon{opacity:.4;font-size:9px}
+.ftable th.sort-asc .sort-icon,.ftable th.sort-desc .sort-icon{opacity:1;color:var(--accent2)}
+.ftable th.sort-asc .sort-icon::after{content:' \25B2'}
+.ftable th.sort-desc .sort-icon::after{content:' \25BC'}
+
+/* ── COPY CVE BUTTON ───────────────────────────────────────────────────── */
+.cve-link{color:#93c5fd;text-decoration:none}
+.cve-link:hover{text-decoration:underline;color:#bfdbfe}
+.copy-btn{background:none;border:none;cursor:pointer;color:var(--muted);font-size:13px;padding:0 3px;opacity:0;transition:opacity .15s,color .15s;vertical-align:middle}
+.fr:hover .copy-btn{opacity:1}
+.copy-btn:hover{color:var(--accent2)}
+.copy-btn.copied{color:#4ade80;opacity:1}
+
+/* ── EXPORT BUTTONS ────────────────────────────────────────────────────── */
+.exp-btn{background:var(--surf2);border:1px solid var(--border2);color:var(--text);padding:5px 11px;border-radius:6px;font-size:11px;font-weight:600;font-family:inherit;cursor:pointer;transition:all .18s;white-space:nowrap}
+.exp-btn:hover{background:var(--accent);border-color:var(--accent);color:#fff;transform:translateY(-1px)}
+
+/* ── SEARCH HIGHLIGHT ──────────────────────────────────────────────────── */
+mark.hl{background:#fbbf2440;color:inherit;border-radius:2px;padding:0 1px}
+body.light mark.hl{background:#fbbf2466}
+
+/* ── COLLAPSE / EXPAND ────────────────────────────────────────────────── */
+.repo-hdr{cursor:pointer}
+.collapse-btn{font-size:11px;color:var(--muted);transition:transform .2s;display:inline-block;margin-left:6px}
+.repo-sec.collapsed .collapse-btn{transform:rotate(-90deg)}
+.repo-body{transition:max-height .3s ease}
+.repo-sec.collapsed .repo-body{display:none}
+
+/* ── DAYS AGO ───────────────────────────────────────────────────────── */
+.dt-full{font-size:10px;color:var(--muted);margin-left:4px}
+
+/* ── FILTER BAR EXTRAS ───────────────────────────────────────────────── */
+.fb-updated{font-size:10px;color:var(--muted);white-space:nowrap;border-left:1px solid var(--border);padding-left:12px}
+
+/* ── PRINT FIX ────────────────────────────────────────────────────────── */
+@media print{.filter-bar,.scroll-top,.copy-btn,.exp-btn,.collapse-btn{display:none!important}.tab-pane{display:block!important}.tab-pane.hidden{display:block!important}.repo-sec.collapsed .repo-body{display:block!important}}
 """
 
 JS = """
 function showTab(evt, id) {
+  evt.stopPropagation();
   const sec = evt.target.closest('.repo-sec');
   sec.querySelectorAll('.tab-pane').forEach(p => p.classList.add('hidden'));
   sec.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
@@ -640,6 +764,40 @@ document.querySelectorAll('.repo-sec').forEach(sec => {
   panes.forEach((p,i) => { if(i > 0) p.classList.add('hidden'); });
   btns.forEach((b,i)  => { if(i > 0) b.classList.remove('active'); });
 });
+
+function escRE(s){return s.replace(/[.*+?^${}()|[\\]\\\\]/g,'\\\\$&');}
+function highlightText(node, q) {
+  if(!q) return;
+  const walk = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+  const hits = [];
+  let n;
+  while((n = walk.nextNode())) {
+    if(n.parentNode.nodeName === 'MARK') continue;
+    if(n.parentNode.nodeName === 'SCRIPT' || n.parentNode.nodeName === 'STYLE') continue;
+    if(n.nodeValue.toLowerCase().includes(q)) hits.push(n);
+  }
+  hits.forEach(n => {
+    const re = new RegExp('(' + escRE(q) + ')', 'gi');
+    const frag = document.createDocumentFragment();
+    n.nodeValue.split(re).forEach(part => {
+      if(part.toLowerCase() === q) {
+        const m = document.createElement('mark');
+        m.className = 'hl';
+        m.textContent = part;
+        frag.appendChild(m);
+      } else {
+        frag.appendChild(document.createTextNode(part));
+      }
+    });
+    n.parentNode.replaceChild(frag, n);
+  });
+}
+function clearHighlights(container){
+  container.querySelectorAll('mark.hl').forEach(m => {
+    m.outerHTML = m.textContent;
+  });
+}
+
 function applyFilters() {
   const sev  = document.getElementById('f-sev').value;
   const tag  = document.getElementById('f-tag').value;
@@ -655,9 +813,104 @@ function applyFilters() {
     if(ok) vis++;
   });
   const el = document.getElementById('vis-count');
-  if(el) el.textContent = `Showing ${vis} findings`;
+  if(el) el.textContent = `Showing ${vis} of ${document.querySelectorAll('tr.fr').length} findings`;
+  document.querySelectorAll('tbody').forEach(tb => { clearHighlights(tb); if(q) highlightText(tb, q); });
 }
 applyFilters();
+
+function sortTable(th, colIdx) {
+  const tbody = th.closest('table').querySelector('tbody');
+  const asc = th.classList.contains('sort-asc');
+  th.closest('thead').querySelectorAll('th').forEach(h => h.classList.remove('sort-asc','sort-desc'));
+  th.classList.add(asc ? 'sort-desc' : 'sort-asc');
+  const rows = Array.from(tbody.querySelectorAll('tr'));
+  rows.sort((a,b) => {
+    const av = a.cells[colIdx]?.dataset?.sort ?? a.cells[colIdx]?.textContent ?? '';
+    const bv = b.cells[colIdx]?.dataset?.sort ?? b.cells[colIdx]?.textContent ?? '';
+    const an = parseFloat(av), bn = parseFloat(bv);
+    const cmp = isNaN(an)||isNaN(bn) ? av.localeCompare(bv) : an - bn;
+    return asc ? -cmp : cmp;
+  });
+  rows.forEach(r => tbody.appendChild(r));
+}
+
+function copyCVE(evt, cveId) {
+  evt.stopPropagation();
+  evt.preventDefault();
+  const btn = evt.currentTarget;
+  navigator.clipboard.writeText(cveId).then(() => {
+    btn.classList.add('copied');
+    btn.title = 'Copied!';
+    setTimeout(() => { btn.classList.remove('copied'); btn.title = 'Copy CVE ID'; }, 1500);
+  }).catch(() => {
+    prompt('Copy CVE ID:', cveId);
+  });
+}
+
+function toggleRepo(anchor) {
+  const sec  = document.getElementById(anchor);
+  if(!sec) return;
+  sec.classList.toggle('collapsed');
+}
+
+function exportCSV() {
+  const rows = Array.from(document.querySelectorAll('tr.fr')).filter(r => r.style.display !== 'none');
+  if(!rows.length){alert('No visible findings to export.');return;}
+  const cols = ['CVE ID','Severity','Score','Repo','Tag','Region','First Seen','Packages'];
+  const csv  = [cols.join(',')];
+  rows.forEach(r => {
+    const d = r.dataset;
+    csv.push([
+      '"'+d.cve+'"','"'+d.sev+'"','"'+d.score+'"','"'+d.repo+'"',
+      '"'+d.tag+'"','"'+d.region+'"','"'+d.date+'"','"'+d.pkg+'"'
+    ].join(','));
+  });
+  const blob = new Blob([csv.join('\\n')], {type:'text/csv'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'cve_report_' + new Date().toISOString().slice(0,10) + '.csv';
+  a.click();
+}
+
+function exportJSON() {
+  const rows = Array.from(document.querySelectorAll('tr.fr')).filter(r => r.style.display !== 'none');
+  if(!rows.length){alert('No visible findings to export.');return;}
+  const data = rows.map(r => ({cve_id:r.dataset.cve,severity:r.dataset.sev,score:r.dataset.score,repo:r.dataset.repo,tag:r.dataset.tag,region:r.dataset.region,first_seen:r.dataset.date,packages:r.dataset.pkg}));
+  const blob = new Blob([JSON.stringify(data,null,2)], {type:'application/json'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'cve_report_' + new Date().toISOString().slice(0,10) + '.json';
+  a.click();
+}
+function toggleTheme(){
+  const body=document.body;
+  const btn=document.getElementById('theme-btn');
+  const lbl=btn?btn.querySelector('.tt-lbl'):null;
+  if(body.classList.contains('light')){
+    body.classList.remove('light');
+    if(lbl)lbl.textContent='Light Mode';
+    if(btn)btn.setAttribute('data-mode','dark');
+    try{localStorage.setItem('rpt-theme','dark');}catch(e){}
+  }else{
+    body.classList.add('light');
+    if(lbl)lbl.textContent='Dark Mode';
+    if(btn)btn.setAttribute('data-mode','light');
+    try{localStorage.setItem('rpt-theme','light');}catch(e){}
+  }
+}
+(function(){
+  try{
+    if(localStorage.getItem('rpt-theme')==='light'){
+      document.body.classList.add('light');
+      const btn=document.getElementById('theme-btn');
+      if(btn){
+        const lbl=btn.querySelector('.tt-lbl');
+        if(lbl)lbl.textContent='Dark Mode';
+        btn.setAttribute('data-mode','light');
+      }
+    }
+  }catch(e){}
+})();
 """
 
 def build_html(
@@ -695,6 +948,7 @@ def build_html(
 <body>
 
 <header class="hdr">
+  <button class="theme-toggle" id="theme-btn" onclick="toggleTheme()" title="Toggle light / dark theme"><span class="tt-lbl">Light Mode</span></button>
   <div class="hdr-top">
     <span class="hdr-icon">🛡️</span>
     <h1 class="hdr-title">{esc(title)}</h1>
@@ -721,7 +975,7 @@ def build_html(
 </div>
 
 <div class="filter-bar">
-  <span class="fb-label">🔎 Filter:</span>
+  <span class="fb-label">&#x1F50E; Filter:</span>
   <select class="fb-sel" id="f-sev" onchange="applyFilters()">
     <option value="">All Severities</option>
     <option>CRITICAL</option><option>HIGH</option>
@@ -736,8 +990,11 @@ def build_html(
     {render_repo_filter_opts(repo_tag_rows)}
   </select>
   <input class="fb-inp" id="f-q" type="text"
-    placeholder="Search CVE ID, package, description…" oninput="applyFilters()">
+    placeholder="Search CVE ID, package, description&#x2026;" oninput="applyFilters()">
   <span class="fb-count" id="vis-count"></span>
+  <button class="exp-btn" onclick="exportCSV()" title="Export visible findings as CSV">&#x2B07; CSV</button>
+  <button class="exp-btn" onclick="exportJSON()" title="Export visible findings as JSON">&#x2B07; JSON</button>
+  <span class="fb-updated">Generated {now_str}</span>
 </div>
 
 <div class="toc-wrap">
@@ -804,17 +1061,27 @@ def main():
 
     report_title = args.title or f"AWS Inspector CVE Report — Account {account_id}"
 
-    # Fetch from all regions
+    # Fetch from all regions (in parallel)
     print("\nFetching findings from AWS Inspector...")
+    if args.exclude_repos:
+        print(f"  Excluding repos : {args.exclude_repos}")
+    if args.min_score is not None:
+        print(f"  Min score       : {args.min_score}")
     all_raw = []
-    for region in args.regions:
-        findings = fetch_all_findings(
-            region,
-            profile=args.profile,
-            cache_dir=args.cache_dir,
-            no_cache=args.no_cache,
-        )
-        all_raw.extend(findings)
+    workers = min(len(args.regions), 8)
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = {
+            executor.submit(
+                fetch_all_findings, r,
+                args.profile, args.cache_dir, args.no_cache
+            ): r for r in args.regions
+        }
+        for future in as_completed(futures):
+            region = futures[future]
+            try:
+                all_raw.extend(future.result())
+            except Exception as exc:
+                print(f"  [{region}] FAILED: {exc}", flush=True)
 
     if not all_raw:
         print("\n⚠️  No findings returned. Check your AWS credentials and regions.")
@@ -823,7 +1090,9 @@ def main():
     # Process
     print("\nProcessing findings...")
     repo_tag_rows, severity_counts, tag_counts, all_cve_ids = process_findings(
-        all_raw, args.tags, args.severity
+        all_raw, args.tags, args.severity,
+        min_score=args.min_score,
+        exclude_repos=args.exclude_repos,
     )
 
     total = sum(len(r) for td in repo_tag_rows.values() for r in td.values())
