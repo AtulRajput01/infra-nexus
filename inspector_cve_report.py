@@ -29,8 +29,8 @@ from datetime import datetime, timezone
 # ──────────────────────────────────────────────────────────────────────────────
 #  CONSTANTS / DEFAULTS
 # ──────────────────────────────────────────────────────────────────────────────
-DEFAULT_TAGS    = ["prod", "prod-v2", "prodv2"]
-DEFAULT_REGIONS = ["us-east-1", "us-west-2"]
+DEFAULT_TAGS    = ["uat-v2", "uat"]
+DEFAULT_REGIONS = ["us-west-2"]
 DEFAULT_OUTPUT  = "cve_report.html"
 PAGE_SIZE       = 100
 
@@ -101,7 +101,18 @@ def parse_args():
         "--exclude-repos", nargs="+", default=[], metavar="REPO",
         help="Repository names to exclude from the report",
     )
+    p.add_argument(
+        "--date", type=parse_date, default=None, metavar="YYYY-MM-DD",
+        help="Only include findings last updated on this UTC date (does not provide historical status)",
+    )
     return p.parse_args()
+
+
+def parse_date(value):
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").date()
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("date must use YYYY-MM-DD format") from exc
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -219,7 +230,25 @@ def _days_ago(date_str):
         return ""
 
 
-def process_findings(all_raw, target_tags, severity_filter=None, min_score=None, exclude_repos=None):
+def _updated_at_utc(finding):
+    updated_at = finding.get("updatedAt")
+    if isinstance(updated_at, (int, float)):
+        return datetime.fromtimestamp(updated_at, timezone.utc)
+    if not isinstance(updated_at, str) or not updated_at:
+        return None
+    try:
+        parsed = datetime.fromisoformat(updated_at.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def process_findings(
+    all_raw, target_tags, severity_filter=None, min_score=None,
+    exclude_repos=None, date_filter=None,
+):
     """
     Deduplicate by findingArn, then filter for images matching target_tags.
     Returns:
@@ -250,6 +279,10 @@ def process_findings(all_raw, target_tags, severity_filter=None, min_score=None,
     all_cve_ids     = set()
 
     for finding in unique:
+        updated_at = _updated_at_utc(finding)
+        if date_filter and (updated_at is None or updated_at.date() != date_filter):
+            continue
+
         sev   = finding.get("severity", "UNTRIAGED")
         score = finding.get("inspectorScore")
 
@@ -288,6 +321,7 @@ def process_findings(all_raw, target_tags, severity_filter=None, min_score=None,
                 "title":       finding.get("title", ""),
                 "description": finding.get("description", ""),
                 "status":      finding.get("status", ""),
+                "updated_at":  updated_at.strftime("%Y-%m-%d %H:%M:%S") if updated_at else "",
                 "first_seen":  first_str,
                 "first_seen_ago": _days_ago(first_str),
                 "last_seen":   str(finding.get("lastObservedAt",  ""))[:19].replace("T", " "),
@@ -399,6 +433,8 @@ def render_finding_rows(rows_list):
             f' data-region="{esc(r["region"])}" data-date="{esc(r["first_seen"])}">' +
             f'<td class="idx">{i}</td>' +
             f'<td class="cve-cell"><code class="cve-id">{cve_link}</code>{copy_btn}</td>' +
+            f'<td><span class="status-badge status-{esc(r["status"]).lower()}">{esc(r["status"])}</span></td>' +
+            f'<td class="dt-cell">{esc(r["updated_at"])}</td>' +
             f'<td data-sort="{SEVERITY_ORDER.get(sev,9)}">{sev_badge(sev)}</td>' +
             f'<td class="score-cell" data-sort="{score_v or 0}">{score_cell(r["score"], sev)}</td>' +
             f'<td class="pkg-cell">{pkg_html(r["packages"])}</td>' +
@@ -460,11 +496,13 @@ def render_repo_sections(repo_tag_rows, target_tags):
                 f'<thead><tr>'
                 f'<th>#</th>'
                 f'<th>CVE ID</th>'
-                f'<th class="sortable" onclick="sortTable(this,2)" title="Sort by Severity">Severity <span class="sort-icon">&#x21F5;</span></th>'
-                f'<th class="sortable" onclick="sortTable(this,3)" title="Sort by Score">Score <span class="sort-icon">&#x21F5;</span></th>'
+                f'<th>Status (current)</th>'
+                f'<th>Last Updated (UTC)</th>'
+                f'<th class="sortable" onclick="sortTable(this,4)" title="Sort by Severity">Severity <span class="sort-icon">&#x21F5;</span></th>'
+                f'<th class="sortable" onclick="sortTable(this,5)" title="Sort by Score">Score <span class="sort-icon">&#x21F5;</span></th>'
                 f'<th>Vulnerable Package(s)</th><th>Description</th>'
                 f'<th>Remediation</th>'
-                f'<th class="sortable" onclick="sortTable(this,7)" title="Sort by First Seen">First Seen <span class="sort-icon">&#x21F5;</span></th>'
+                f'<th class="sortable" onclick="sortTable(this,9)" title="Sort by First Seen">First Seen <span class="sort-icon">&#x21F5;</span></th>'
                 f'<th>Image Digest</th><th>Platform</th><th>Region</th>'
                 f'</tr></thead>'
                 f'<tbody>{render_finding_rows(rows_list)}</tbody>'
@@ -673,6 +711,10 @@ table.ftable{width:100%;border-collapse:collapse;font-size:12px}
 .pkg-path{color:#475569;font-size:10px;word-break:break-all;margin-top:1px}
 .desc-cell{max-width:280px;color:#94a3b8;font-size:11px}
 .rem-cell{max-width:190px;color:#94a3b8;font-size:11px}
+.status-badge{display:inline-block;padding:3px 8px;border-radius:12px;font-size:10px;font-weight:700}
+.status-active{color:#4ade80;background:#4ade801a}
+.status-suppressed{color:#f5c518;background:#f5c5181a}
+.status-closed{color:#94a3b8;background:#94a3b81a}
 .dt-cell{min-width:120px;color:var(--muted);font-size:11px;white-space:nowrap}
 .hash-cell{min-width:110px;color:#475569;font-size:10px}
 .plat-cell{color:var(--muted);font-size:11px;white-space:nowrap}
@@ -915,7 +957,8 @@ function toggleTheme(){
 
 def build_html(
     title, account_id, regions, target_tags,
-    repo_tag_rows, severity_counts, tag_counts, all_cve_ids, now_str
+    repo_tag_rows, severity_counts, tag_counts, all_cve_ids, now_str,
+    date_filter=None,
 ):
     total   = sum(len(r) for td in repo_tag_rows.values() for r in td.values())
     repos   = sorted(repo_tag_rows.keys())
@@ -963,6 +1006,7 @@ def build_html(
     <div class="hdr-meta-item">📦 Repositories: <strong>{len(repos)}</strong></div>
     <div class="hdr-meta-item">🔍 Total Findings: <strong>{total}</strong></div>
     <div class="hdr-meta-item">🐛 Unique CVEs: <strong>{len(all_cve_ids)}</strong></div>
+    {f'<div class="hdr-meta-item">📅 Updated on (UTC): <strong>{date_filter.isoformat()}</strong> — status shown is current, not historical</div>' if date_filter else ''}
   </div>
 </header>
 
@@ -1052,6 +1096,8 @@ def main():
         print(f"  Profile : {args.profile}")
     if args.cache_dir:
         print(f"  Cache   : {args.cache_dir}")
+    if args.date:
+        print(f"  Updated : {args.date.isoformat()} (UTC; current status only)")
     print()
 
     # Resolve account
@@ -1093,6 +1139,7 @@ def main():
         all_raw, args.tags, args.severity,
         min_score=args.min_score,
         exclude_repos=args.exclude_repos,
+        date_filter=args.date,
     )
 
     total = sum(len(r) for td in repo_tag_rows.values() for r in td.values())
@@ -1105,8 +1152,11 @@ def main():
     print(f"  Unique CVEs       : {len(all_cve_ids)}")
 
     if total == 0:
-        print(f"\n⚠️  No findings matched tags: {args.tags}")
-        print("   Check that these tags exist in your ECR images.")
+        if args.date:
+            print(f"\n⚠️  No findings matched the requested filters for {args.date.isoformat()} (UTC).")
+        else:
+            print(f"\n⚠️  No findings matched tags: {args.tags}")
+            print("   Check that these tags exist in your ECR images.")
         sys.exit(0)
 
     # Build HTML
@@ -1114,7 +1164,8 @@ def main():
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     html = build_html(
         report_title, account_id, args.regions, args.tags,
-        repo_tag_rows, severity_counts, tag_counts, all_cve_ids, now_str
+        repo_tag_rows, severity_counts, tag_counts, all_cve_ids, now_str,
+        date_filter=args.date,
     )
 
     # Write output

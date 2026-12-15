@@ -65,6 +65,9 @@ python3 inspector_cve_report.py --cache-dir ./cache --no-cache
 # Only show Critical and High findings
 python3 inspector_cve_report.py --severity CRITICAL HIGH
 
+# Findings last updated on a specific UTC date
+python3 inspector_cve_report.py --date 2026-12-15
+
 # Custom report title
 python3 inspector_cve_report.py --title "MyApp Production CVE Report Q4 2026"
 
@@ -90,6 +93,12 @@ python3 inspector_cve_report.py \
 | `--no-cache` | false | Ignore cached pages, re-fetch |
 | `--severity` | (all) | Filter by severity level(s) |
 | `--title` | (auto) | Custom report title |
+| `--date YYYY-MM-DD` | (all dates) | Only include findings last updated on that UTC date |
+
+`--date` filters on AWS Inspector's `updatedAt` date, and the report displays
+the finding's status returned by AWS Inspector. Inspector's findings API returns
+the current status, not a historical status snapshot, so this cannot guarantee
+what the status was on that date if the finding changed afterward.
 
 ## Report Features
 
