@@ -29,7 +29,7 @@ from datetime import datetime, timedelta, timezone
 # ──────────────────────────────────────────────────────────────────────────────
 # Edit these values to run the script without command-line options.
 INSTANCE_IDS = ["i-0fd14a7362cd37b45", "i-05d906951fdf10c8f", "i-0909bbd16d2f15b21", "i-05b08ebe4f58307df"]  # Example: ["i-0123456789abcdef0", "i-abcdef0123456789"]
-REPORT_DATE = "2026-12-10"  # Set "2026-12-15" to filter; None uses current findings
+REPORT_DATE = None  # Set "YYYY-MM-DD" to request historical status; None uses current findings
 
 DEFAULT_REGIONS = ["us-west-2"]
 DEFAULT_OUTPUT  = "instance_cve_report.html"
