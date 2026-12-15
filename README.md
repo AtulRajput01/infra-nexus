@@ -100,6 +100,46 @@ the finding's status returned by AWS Inspector. Inspector's findings API returns
 the current status, not a historical status snapshot, so this cannot guarantee
 what the status was on that date if the finding changed afterward.
 
+## EC2 Instance Report
+
+Use the separate `inspector_instance_cve_report.py` script to report findings
+for one or more EC2 instance IDs:
+
+```bash
+python3 inspector_instance_cve_report.py \
+  --instance-ids i-0123456789abcdef0 i-abcdef0123456789
+
+# Optional: show each finding's status as of this UTC date
+python3 inspector_instance_cve_report.py \
+  --instance-ids i-0123456789abcdef0 i-abcdef0123456789 \
+  --date 2026-12-15 \
+  --regions us-west-2 \
+  --profile production
+```
+
+You can also set these values near the top of
+`inspector_instance_cve_report.py` and run it without those command-line
+options:
+
+```python
+INSTANCE_IDS = ["i-0123456789abcdef0", "i-abcdef0123456789"]
+REPORT_DATE = None  # Or "2026-12-15" to filter by date
+```
+
+Leave `REPORT_DATE = None` to report current findings. Command-line values
+override the script-level settings.
+
+Without `--date`, the instance report shows current findings and statuses. With
+`--date`, it uses Security Hub CSPM's `GetFindingHistory` API to reconstruct the
+Inspector finding status at the end of that UTC date. This requires Security Hub
+CSPM to have received the Inspector findings and the AWS identity to have
+`securityhub:GetFindingHistory` permission. If a finding's history cannot be
+retrieved, its status is marked `HISTORY UNAVAILABLE`. Findings first observed
+after the selected date are excluded.
+
+The script uses the same AWS permissions, caching, severity, minimum-score,
+output, and report-title options as the ECR script.
+
 ## Report Features
 
 The generated HTML report includes:
@@ -140,6 +180,9 @@ Minimum IAM policy required:
   ]
 }
 ```
+
+For historical EC2 reports using `--date`, also grant
+`securityhub:GetFindingHistory`.
 
 ## Output File
 
