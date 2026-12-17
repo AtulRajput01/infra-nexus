@@ -126,10 +126,12 @@ INSTANCE_IDS = ["i-0123456789abcdef0", "i-abcdef0123456789"]
 REPORT_DATE = None  # Or "2026-12-15" to filter by date
 ```
 
-Leave `REPORT_DATE = None` to report current findings. Command-line values
-override the script-level settings.
+Leave `REPORT_DATE = None` to report current active findings only; resolved
+(`CLOSED`) and suppressed findings are excluded. Command-line values override
+the script-level settings.
 
-Without `--date`, the instance report shows current findings and statuses. With
+Without `--date`, the instance report shows only findings whose current status
+is `ACTIVE`. With
 `--date`, it uses Security Hub CSPM's `GetFindingHistory` API to reconstruct the
 Inspector finding status at the end of that UTC date. This requires Security Hub
 CSPM to have received the Inspector findings and the AWS identity to have

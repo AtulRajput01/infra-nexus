@@ -28,10 +28,10 @@ from datetime import datetime, timedelta, timezone
 #  CONSTANTS / DEFAULTS
 # ──────────────────────────────────────────────────────────────────────────────
 # Edit these values to run the script without command-line options.
-INSTANCE_IDS = ["i-0fd14a7362cd37b45", "i-05d906951fdf10c8f", "i-0909bbd16d2f15b21", "i-05b08ebe4f58307df"]  # Example: ["i-0123456789abcdef0", "i-abcdef0123456789"]
-REPORT_DATE = None  # Set "YYYY-MM-DD" to request historical status; None uses current findings
+INSTANCE_IDS = ["i-hhskjhsiehwo", "hwekjwhnklew", "ib9954", "i-037", "i-885"]  # Example: ["i-0123456789abcdef0", "i-abcdef0123456789"]
+REPORT_DATE = None  # Set "YYYY-MM-DD" for historical status; None includes current ACTIVE findings
 
-DEFAULT_REGIONS = ["us-west-2"]
+DEFAULT_REGIONS = ["us-east-1"]
 DEFAULT_OUTPUT  = "instance_cve_report.html"
 PAGE_SIZE       = 100
 RESOURCE_ID_FILTER_LIMIT = 10
@@ -163,7 +163,7 @@ def fetch_findings_batch(region, instance_ids, date_filter, profile, cache_dir, 
     print(f"  [{region}] Fetching findings for {len(instance_ids)} instance(s)...", flush=True)
 
     if cache_dir:
-        cache_input = "securityhub-history-v1:" + json.dumps({
+        cache_input = "inspector-active-status-v2:" + json.dumps({
             "instance_ids": sorted(set(instance_ids)),
             "as_of_date": date_filter.isoformat() if date_filter else None,
         })
@@ -183,6 +183,11 @@ def fetch_findings_batch(region, instance_ids, date_filter, profile, cache_dir, 
     if date_filter:
         filter_criteria["firstObservedAt"] = [{
             "endInclusive": _date_end_utc(date_filter).timestamp(),
+        }]
+    else:
+        filter_criteria["findingStatus"] = [{
+            "comparison": "EQUALS",
+            "value": "ACTIVE",
         }]
     instance_filter = json.dumps(filter_criteria)
 
@@ -445,6 +450,9 @@ def process_findings(
         tag_counts[instance_id] = 0
 
     for finding in unique:
+        if not date_filter and finding.get("status") != "ACTIVE":
+            continue
+
         updated_at = _timestamp_utc(finding.get("updatedAt"))
         first_observed_at = _timestamp_utc(finding.get("firstObservedAt"))
         if date_filter and (
